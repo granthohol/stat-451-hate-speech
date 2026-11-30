@@ -53,6 +53,7 @@ about 12,000 requests (roughly 2-3 hours).
 import argparse
 import random
 import re
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -102,7 +103,7 @@ def iter_months(start: str, end: str):
 
 
 def fetch_comments(subreddit: str, after: int, before: int, limit: int,
-                   session: requests.Session, max_retries: int = 5) -> list[dict]:
+                   session: requests.Session, max_retries: int = 7) -> list[dict]:
     """Fetch up to `limit` comments in [after, before), oldest first."""
     params = {
         "subreddit": subreddit,
@@ -112,33 +113,98 @@ def fetch_comments(subreddit: str, after: int, before: int, limit: int,
         "sort": "asc",
         "fields": FIELDS,
     }
+    last_error = None
     for attempt in range(max_retries):
         try:
             resp = session.get(API_URL, params=params, timeout=60)
-        except requests.RequestException:
+        except requests.RequestException as e:
+            last_error = repr(e)
             time.sleep(2 ** attempt)
             continue
         if resp.status_code == 429:  # rate limited: wait as long as the server asks
+            last_error = "HTTP 429"
             wait = float(resp.headers.get("X-RateLimit-Reset", 2 ** attempt))
             time.sleep(wait + 1)
             continue
-        if resp.status_code >= 500:
+        # The API sometimes answers a slow or overloaded query with a 422 (e.g. a
+        # timeout) even though the same request works a moment later, so retry it.
+        if resp.status_code >= 500 or resp.status_code == 422:
+            last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
             time.sleep(2 ** attempt)
             continue
         resp.raise_for_status()
         payload = resp.json()
         if isinstance(payload, dict) and payload.get("error"):
             # e.g. "Query timed out"; retrying usually works once the DB warms up
+            last_error = str(payload["error"])
             time.sleep(2 ** attempt)
             continue
         return payload["data"] if isinstance(payload, dict) else payload
-    raise RuntimeError(f"Failed to fetch r/{subreddit} after {after} ({max_retries} attempts)")
+    raise RuntimeError(f"Failed to fetch r/{subreddit} after {after} "
+                       f"({max_retries} attempts, last error: {last_error})")
+
+
+def fmt_duration(seconds: float) -> str:
+    """Format seconds as e.g. '1h05m' or '4m30s'."""
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
+
+
+class Progress:
+    """A single status line, rewritten in place, showing overall progress and ETA.
+
+    Progress is counted in windows (requests), since every window takes about the
+    same time. If output is not a terminal (e.g. redirected to a log file), the
+    live line is skipped and only the per-month log lines are printed.
+    """
+
+    BAR_WIDTH = 20
+
+    def __init__(self, total_windows: int, total_months: int):
+        self.total = total_windows
+        self.total_months = total_months
+        self.done = 0
+        self.months_done = 0
+        self.start = time.monotonic()
+        self.live = sys.stdout.isatty()
+
+    def eta(self) -> str:
+        if not self.done:
+            return "?"
+        elapsed = time.monotonic() - self.start
+        return fmt_duration(elapsed / self.done * (self.total - self.done))
+
+    def window_done(self, label: str, w: int, windows: int):
+        self.done += 1
+        if not self.live:
+            return
+        frac = self.done / self.total if self.total else 1.0
+        filled = int(frac * self.BAR_WIDTH)
+        bar = "#" * filled + "-" * (self.BAR_WIDTH - filled)
+        line = (f"{label} ({self.months_done + 1}/{self.total_months}) "
+                f"window {w + 1}/{windows} [{bar}] {100 * frac:4.1f}% ~{self.eta()} left")
+        print(f"\r\033[K{line}", end="", flush=True)
+
+    def month_done(self, msg: str):
+        self.months_done += 1
+        elapsed = fmt_duration(time.monotonic() - self.start)
+        self.log(f"{msg} ({self.months_done}/{self.total_months} months, "
+                 f"{elapsed} elapsed, ~{self.eta()} left)")
+
+    def log(self, msg: str):
+        """Print a permanent line without clobbering the live status line."""
+        if self.live:
+            print("\r\033[K", end="")
+        print(msg, flush=True)
 
 
 def sample_month(subreddit: str, year: int, month: int, windows: int, per_window: int,
-                 rng: random.Random, fetch, pause: float = 0.5) -> pd.DataFrame:
+                 rng: random.Random, fetch, pause: float = 0.5,
+                 on_window=None) -> pd.DataFrame:
     """Sample one subreddit-month with random time windows. `fetch` has the same
-    signature as fetch_comments minus the session (passed in so it can be tested)."""
+    signature as fetch_comments minus the session (passed in so it can be tested).
+    `on_window(w)`, if given, is called after each window for progress reporting."""
     m_start, m_end = month_bounds(year, month)
     rows = []
     for w in range(windows):
@@ -146,6 +212,8 @@ def sample_month(subreddit: str, year: int, month: int, windows: int, per_window
         comments = fetch(subreddit, t0, m_end, per_window)
         if pause:
             time.sleep(pause)
+        if on_window:
+            on_window(w)
         if not comments:
             continue
         # The window ends at its last comment, or at month end if it ran out of comments.
@@ -190,17 +258,25 @@ def main():
     def fetch(sub, after, before, limit):
         return fetch_comments(sub, after, before, limit, session)
 
-    for year, month in iter_months(args.start, args.end):
+    months = list(iter_months(args.start, args.end))
+    todo = [(y, m) for y, m in months
+            if not (out_dir / f"{y:04d}-{m:02d}.parquet").exists()]
+    if len(todo) < len(months):
+        print(f"r/{args.subreddit}: skipping {len(months) - len(todo)} months already saved")
+    print(f"r/{args.subreddit}: sampling {len(todo)} months, {args.windows} windows each")
+    progress = Progress(len(todo) * args.windows, len(todo))
+
+    for year, month in todo:
         path = out_dir / f"{year:04d}-{month:02d}.parquet"
-        if path.exists():
-            print(f"skip  r/{args.subreddit} {year}-{month:02d} (exists)")
-            continue
+        label = f"r/{args.subreddit} {year}-{month:02d}"
         # Seed per subreddit-month so reruns of any month give the same sample.
         rng = random.Random(f"{args.seed}-{args.subreddit}-{year}-{month}")
         df = sample_month(args.subreddit, year, month, args.windows, args.per_window,
-                          rng, fetch, args.pause)
+                          rng, fetch, args.pause,
+                          on_window=lambda w: progress.window_done(label, w, args.windows))
         df.to_parquet(path, index=False)
-        print(f"saved r/{args.subreddit} {year}-{month:02d}: {len(df)} comments")
+        progress.month_done(f"saved {label}: {len(df)} comments")
+    progress.log(f"done in {fmt_duration(time.monotonic() - progress.start)}")
 
 
 if __name__ == "__main__":
