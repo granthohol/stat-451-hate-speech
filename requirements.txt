@@ -1,7 +1,10 @@
 pandas>=2.0
 numpy
-requests
-pyarrow
 scikit-learn
+joblib
+statsmodels
 matplotlib
+pyarrow
+requests
 py3langid
+jupyter

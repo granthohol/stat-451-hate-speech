@@ -21,7 +21,7 @@ often per comment. To correct this, each comment gets the weight
 
 which is proportional to how busy the subreddit was at that time. Weighted
 averages over comments then estimate the true monthly average. Use these
-weights when computing monthly prevalence.
+weights when computing monthly flagged rates.
 
 Deleted/removed comments, known bots, and non-English comments are dropped
 AFTER the window's span is measured, so the weights still reflect total activity.
